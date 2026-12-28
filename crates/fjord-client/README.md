@@ -15,7 +15,12 @@ fjord-schema = "0.6.3"
 What it is made of is `fjord-wire` and a socket. It depends on no storage engine, no query
 engine and no async runtime — the calls are blocking, and the I/O policy is the program's:
 reconnection, retry and timeouts belong to a caller that knows whether it is a shell telling
-a person or a deriver that should try again.
+a person or a deriver that should try again. The seam for it is `Connection::over`, which
+takes a socket the program made and configured, timeouts included. An `Interrupter`, taken
+from that socket or from the connection, is a handle another thread holds to end a call that
+is waiting on the server. A connection that was interrupted, or whose read or write failed
+or timed out, is finished — every later call on it is an error, and the thing to do is open
+another.
 
 - **Connect** over a Unix socket or TCP. One protocol, one handshake; only the pipe differs.
 - **Query** and page. A result is a *bookmark* rather than an iterator holding the socket, so

@@ -108,8 +108,8 @@ pub use fjord_wire as wire;
 pub use fjord_schema::lasso;
 
 pub use fjord_client::{
-    Address, ClientError, Connection, DEFAULT_PORT, Endpoint, Expander, FULL_DEPTH, Hello, Rows,
-    Sealed, Written,
+    Address, ClientError, Connection, DEFAULT_PORT, Endpoint, Expander, FULL_DEPTH, Hello,
+    Interrupter, Rows, Sealed, Socket, Written,
 };
 pub use fjord_schema::{id::FactId, schema::Schema};
 pub use fjord_wire::{

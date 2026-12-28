@@ -73,6 +73,17 @@
 //!   something else is holding, and [`ErrorCode::Busy`](fjord_wire::ErrorCode) for a
 //!   server at its connection cap, which is the one that can arrive in answer to
 //!   `open` itself rather than to anything asked over it.
+//!
+//!   **The seam a program applies its policy through is [`Connection::over`]**, which
+//!   takes a socket the program made and configured — a read timeout, a bounded
+//!   connect — and is what the other constructors are written in terms of. A read here
+//!   waits for as long as the server takes, the handshake's included, so the thread
+//!   that would give up is the one that is blocked; an [`Interrupter`], taken from the
+//!   [`Socket`] before the handshake or from the [`Connection`] after it, is the handle
+//!   another thread holds to end the wait. Whatever ends it — an interrupt, a timeout
+//!   the program set, or a read or write that failed by itself — the connection is
+//!   finished: a frame may be half read, so every later call on it is
+//!   [`ClientError::Io`] and the thing to do is drop it and open another.
 //! - **Concurrency.** Frames for other streams are parked rather than dropped, so
 //!   several results can be open at once; but one thread drives the socket. A
 //!   background reader is a different design and this one has no need of it yet.
@@ -84,7 +95,7 @@ pub mod expand;
 pub mod rows;
 
 pub use address::{Address, DEFAULT_PORT, Endpoint};
-pub use connection::{Connection, Hello, Sealed, Written};
+pub use connection::{Connection, Hello, Interrupter, Sealed, Socket, Written};
 pub use error::ClientError;
 pub use expand::{Expander, FULL_DEPTH};
 pub use rows::Rows;

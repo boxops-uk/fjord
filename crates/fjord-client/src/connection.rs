@@ -3,9 +3,13 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
+    net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use fjord_schema::{
@@ -74,28 +78,151 @@ enum Transport {
     Tcp(std::net::TcpStream),
 }
 
-impl Read for Transport {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+impl Transport {
+    fn shutdown(&self) -> std::io::Result<()> {
         match self {
-            Transport::Unix(socket) => socket.read(buffer),
-            Transport::Tcp(socket) => socket.read(buffer),
+            Transport::Unix(socket) => socket.shutdown(Shutdown::Both),
+            Transport::Tcp(socket) => socket.shutdown(Shutdown::Both),
         }
     }
 }
 
-impl Write for Transport {
+impl Read for &Transport {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Transport::Unix(socket) => (&*socket).read(buffer),
+            Transport::Tcp(socket) => (&*socket).read(buffer),
+        }
+    }
+}
+
+impl Write for &Transport {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         match self {
-            Transport::Unix(socket) => socket.write(buffer),
-            Transport::Tcp(socket) => socket.write(buffer),
+            Transport::Unix(socket) => (&*socket).write(buffer),
+            Transport::Tcp(socket) => (&*socket).write(buffer),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Transport::Unix(socket) => socket.flush(),
-            Transport::Tcp(socket) => socket.flush(),
+            Transport::Unix(socket) => (&*socket).flush(),
+            Transport::Tcp(socket) => (&*socket).flush(),
         }
+    }
+}
+
+/// The socket, and whether an [`Interrupter`] has ended it.
+///
+/// Shared so that an interrupter reaches the socket the connection is blocked on
+/// without owning a second descriptor for it.
+struct Link {
+    transport: Transport,
+    /// Shutting the socket down does not discard what the kernel already buffered, so
+    /// without this a connection interrupted between two reads would go on to answer
+    /// from the buffer — an interrupt that sometimes works.
+    interrupted: AtomicBool,
+}
+
+/// **A socket the caller made**, for [`Connection::over`].
+///
+/// Made from a connected [`UnixStream`] or [`TcpStream`](std::net::TcpStream) with
+/// `from`, after the program has configured it however it likes — a read timeout, a
+/// bounded connect, keepalive. The client changes none of that and adds nothing to it.
+///
+/// Naming it before handing it over is only needed for one thing: taking an
+/// [`interrupter`](Socket::interrupter) **before** the handshake, which is the only way
+/// to hold one for a connection that does not exist yet.
+pub struct Socket {
+    link: Arc<Link>,
+}
+
+impl Socket {
+    /// A handle that ends whatever connection is made over this socket, the handshake
+    /// that makes it included.
+    #[must_use]
+    pub fn interrupter(&self) -> Interrupter {
+        Interrupter {
+            link: Arc::downgrade(&self.link),
+        }
+    }
+
+    fn new(transport: Transport) -> Socket {
+        Socket {
+            link: Arc::new(Link {
+                transport,
+                interrupted: AtomicBool::new(false),
+            }),
+        }
+    }
+}
+
+impl From<UnixStream> for Socket {
+    fn from(stream: UnixStream) -> Socket {
+        Socket::new(Transport::Unix(stream))
+    }
+}
+
+impl From<std::net::TcpStream> for Socket {
+    fn from(stream: std::net::TcpStream) -> Socket {
+        Socket::new(Transport::Tcp(stream))
+    }
+}
+
+impl std::fmt::Debug for Socket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Socket").finish_non_exhaustive()
+    }
+}
+
+/// **A way to end a connection from another thread.**
+///
+/// Made by [`Socket::interrupter`] or [`Connection::interrupter`], which are the same
+/// handle taken before and after the handshake. The client has no timeouts of its own,
+/// so a program that wants a deadline keeps this, runs its own clock, and calls
+/// [`interrupt`](Interrupter::interrupt) when the wait has been long enough.
+///
+/// It is not [`Connection::cancel`], which is in band, ends one result and leaves the
+/// connection working. This is out of band and ends the connection.
+///
+/// It does not keep the socket open: once the connection is dropped, the handle is
+/// inert.
+#[derive(Clone)]
+pub struct Interrupter {
+    link: Weak<Link>,
+}
+
+impl Interrupter {
+    /// Shut the connection down, waking a call blocked reading from it.
+    ///
+    /// The blocked call returns [`ClientError::Io`], and so does every later call on
+    /// that connection: **an interrupted connection is finished.** A frame may have been
+    /// half read, so nothing after it can be trusted to be a frame boundary, and the
+    /// only thing left to do with the [`Connection`] is drop it. A [`Rows`] that was
+    /// open on it is lost with it; a
+    /// [resume token](crate::Rows::resume_token) taken earlier is still good on a new
+    /// connection.
+    ///
+    /// Calling it again, or after the connection has been dropped or has already
+    /// failed, does nothing.
+    pub fn interrupt(&self) {
+        let Some(link) = self.link.upgrade() else {
+            return;
+        };
+
+        // The flag first: a reader woken by the shutdown must already find the
+        // connection refused, or it could start one more read from buffered bytes.
+        link.interrupted.store(true, Ordering::Release);
+
+        // The only failure is a socket that is already not connected, which is the
+        // state being asked for.
+        let _ = link.transport.shutdown();
+    }
+}
+
+impl std::fmt::Debug for Interrupter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interrupter").finish_non_exhaustive()
     }
 }
 
@@ -116,7 +243,13 @@ impl Write for Transport {
 /// wire format should need nothing of the server's runtime, and this is where that
 /// claim is either true or not.
 pub struct Connection {
-    socket: Transport,
+    link: Arc<Link>,
+    /// A read or a write failed, so the socket may be part-way through a frame.
+    ///
+    /// Reading on from there would decode the middle of a payload as a header, which
+    /// surfaces as a wrong answer or a wild allocation rather than as the I/O error it
+    /// was. Every later call is refused instead.
+    failed: bool,
     schema: Arc<Schema>,
     hello: Hello,
     next_stream: u32,
@@ -161,13 +294,38 @@ impl Connection {
         assert_schema: bool,
     ) -> Result<Connection, ClientError> {
         let stream = UnixStream::connect(socket)?;
-        Connection::establish(
-            Transport::Unix(stream),
-            database,
-            schema,
-            mode,
-            assert_schema,
-        )
+        Connection::over(stream, database, schema, mode, assert_schema)
+    }
+
+    /// Complete the handshake over a socket the caller already connected.
+    ///
+    /// **This is where a program applies its I/O policy**, and what
+    /// [`connect`](Connection::connect) and [`connect_tcp`](Connection::connect_tcp) are
+    /// written in terms of. Those two make a socket with no timeouts and wait for as
+    /// long as the peer takes, the handshake included; a program that wants a bound
+    /// makes the socket itself and sets one, or takes a [`Socket::interrupter`] first
+    /// and ends the wait from another thread.
+    ///
+    /// `socket` is a connected [`UnixStream`], a connected
+    /// [`TcpStream`](std::net::TcpStream), or a [`Socket`] made from either. It is used
+    /// as it was given: `connect_tcp` turns Nagle's algorithm off and this does not, so
+    /// a caller bringing a TCP stream wants `set_nodelay(true)` on it.
+    ///
+    /// A timeout set on the socket surfaces as [`ClientError::Io`] from whichever call
+    /// it expires in, and that connection is then finished — see
+    /// [`Interrupter::interrupt`], which leaves it in the same state for the same reason.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect`](Connection::connect), less the failure to connect.
+    pub fn over(
+        socket: impl Into<Socket>,
+        database: &str,
+        schema: Arc<Schema>,
+        mode: Mode,
+        assert_schema: bool,
+    ) -> Result<Connection, ClientError> {
+        Connection::establish(socket.into(), database, schema, mode, assert_schema)
     }
 
     /// Connect to wherever `endpoint` says, and complete the handshake.
@@ -224,13 +382,7 @@ impl Connection {
         // waiting for company that is not coming.
         stream.set_nodelay(true)?;
 
-        Connection::establish(
-            Transport::Tcp(stream),
-            database,
-            schema,
-            mode,
-            assert_schema,
-        )
+        Connection::over(stream, database, schema, mode, assert_schema)
     }
 
     /// Open a **control session**: bound to no database, for lifecycle requests.
@@ -274,14 +426,15 @@ impl Connection {
     }
 
     fn establish(
-        socket: Transport,
+        socket: Socket,
         database: &str,
         schema: Arc<Schema>,
         mode: Mode,
         assert_schema: bool,
     ) -> Result<Connection, ClientError> {
         let mut connection = Connection {
-            socket,
+            link: socket.link,
+            failed: false,
             schema,
             hello: Hello {
                 version: 0,
@@ -372,6 +525,23 @@ impl Connection {
 
     pub fn hello(&self) -> &Hello {
         &self.hello
+    }
+
+    /// A handle that ends this connection from another thread.
+    ///
+    /// Every call here that reads from the server waits for as long as the server takes,
+    /// and the thread that is waiting cannot also be the one that gives up. Take this
+    /// before making such a call, hand it to whatever keeps the deadline, and see
+    /// [`Interrupter::interrupt`] for what the connection is afterwards.
+    ///
+    /// The handshake reads too, and by the time this can be called it is over: to
+    /// bound that, take [`Socket::interrupter`] and connect with
+    /// [`over`](Connection::over).
+    #[must_use]
+    pub fn interrupter(&self) -> Interrupter {
+        Interrupter {
+            link: Arc::downgrade(&self.link),
+        }
     }
 
     #[must_use]
@@ -1159,10 +1329,38 @@ impl Connection {
         stream: StreamId,
         payload: &[u8],
     ) -> Result<(), ClientError> {
+        self.refuse_if_finished()?;
+
         let mut out = Vec::with_capacity(frame::HEADER_LEN + payload.len());
         encode_frame(&mut out, kind, stream, payload)?;
-        self.socket.write_all(&out)?;
+
+        let mut socket = &self.link.transport;
+        if let Err(error) = socket.write_all(&out) {
+            self.failed = true;
+            return Err(error.into());
+        }
+
         Ok(())
+    }
+
+    /// Refuse to touch a socket that was interrupted or that failed mid-frame.
+    ///
+    /// Asked before every read and write, and before a parked frame is handed out: a
+    /// frame parked before the failure is whole, but delivering it would let a result
+    /// carry on a little way down a connection that cannot finish it.
+    fn refuse_if_finished(&self) -> Result<(), ClientError> {
+        let why = if self.link.interrupted.load(Ordering::Acquire) {
+            "it was interrupted"
+        } else if self.failed {
+            "an earlier read or write on it failed"
+        } else {
+            return Ok(());
+        };
+
+        Err(ClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            format!("this connection is finished: {why}"),
+        )))
     }
 
     /// The next frame for an open **query result**, marking `rows` terminal if the
@@ -1214,6 +1412,8 @@ impl Connection {
         &mut self,
         stream: StreamId,
     ) -> Result<(StreamId, FrameKind, Vec<u8>), ClientError> {
+        self.refuse_if_finished()?;
+
         if let Some(frame) = self.parked.get_mut(&stream.0).and_then(VecDeque::pop_front) {
             return Ok((stream, frame.0, frame.1));
         }
@@ -1237,16 +1437,30 @@ impl Connection {
     }
 
     fn recv_any(&mut self) -> Result<(FrameHeader, Vec<u8>), ClientError> {
-        let mut head = [0u8; frame::HEADER_LEN];
-        self.socket.read_exact(&mut head)?;
+        self.refuse_if_finished()?;
 
-        let header = frame::decode_header(&head)?;
+        let frame = read_frame(&self.link.transport);
 
-        let mut payload = vec![0u8; header.length as usize];
-        self.socket.read_exact(&mut payload)?;
+        // Any failure, a header that does not decode included: each leaves the socket
+        // somewhere other than a frame boundary.
+        if frame.is_err() {
+            self.failed = true;
+        }
 
-        Ok((header, payload))
+        frame
     }
+}
+
+fn read_frame(mut socket: &Transport) -> Result<(FrameHeader, Vec<u8>), ClientError> {
+    let mut head = [0u8; frame::HEADER_LEN];
+    socket.read_exact(&mut head)?;
+
+    let header = frame::decode_header(&head)?;
+
+    let mut payload = vec![0u8; header.length as usize];
+    socket.read_exact(&mut payload)?;
+
+    Ok((header, payload))
 }
 
 impl std::fmt::Debug for Connection {
