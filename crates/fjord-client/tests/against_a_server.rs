@@ -3064,3 +3064,449 @@ fn a_write_that_did_not_ask_for_ids_is_one_frame_as_it_always_was() {
     let mut result = connection.query("P where src.File P").expect("a query");
     assert_eq!(connection.drain(&mut result).expect("rows").len(), 2);
 }
+
+// ---- ending a connection from outside it ------------------------------------
+
+/// How long a test waits for something that should be immediate. Generous, because
+/// what it bounds is a hang: a call that an interrupt failed to wake never returns.
+const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(10);
+
+trait Duplex: Read + Write + Send {}
+impl<T: Read + Write + Send> Duplex for T {}
+
+struct FakePeer {
+    endpoint: fjord_client::Endpoint,
+    thread: thread::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl FakePeer {
+    fn open(&self) -> Connection {
+        Connection::open(
+            &self.endpoint,
+            "code",
+            Arc::new(schema()),
+            Mode::ReadOnly,
+            false,
+        )
+        .expect("the handshake completes")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Pipe {
+    Unix,
+    Tcp,
+}
+
+/// A peer on either transport that completes the handshake and then does `then`.
+fn fake_peer(pipe: Pipe, then: impl FnOnce(Box<dyn Duplex>) + Send + 'static) -> FakePeer {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+
+    let (endpoint, accept): (_, Box<dyn FnOnce() -> Box<dyn Duplex> + Send>) = match pipe {
+        Pipe::Unix => {
+            let socket = dir.path().join("peer.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+            (
+                fjord_client::Endpoint::Unix(socket),
+                Box::new(move || Box::new(listener.accept().expect("a connection").0)),
+            )
+        }
+        Pipe::Tcp => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            let authority = listener.local_addr().expect("its address").to_string();
+            (
+                fjord_client::Endpoint::Tcp(authority),
+                Box::new(move || Box::new(listener.accept().expect("a connection").0)),
+            )
+        }
+    };
+
+    let thread = thread::spawn(move || {
+        let mut stream = accept();
+
+        let startup = read_peer_frame(&mut stream);
+        assert_eq!(startup.kind, fjord_wire::protocol::kinds::STARTUP);
+        send_peer_frame(
+            &mut stream,
+            fjord_wire::protocol::kinds::READY,
+            startup.stream,
+            &fjord_wire::protocol::encode_ready(&fjord_wire::protocol::Ready {
+                version: fjord_wire::protocol::VERSION,
+                schema_fingerprint: 0,
+                predicates: 0,
+            }),
+        );
+
+        then(stream);
+    });
+
+    FakePeer {
+        endpoint,
+        thread,
+        _dir: dir,
+    }
+}
+
+fn read_peer_frame(stream: &mut dyn Duplex) -> fjord_wire::FrameHeader {
+    let mut head = [0u8; fjord_wire::frame::HEADER_LEN];
+    stream
+        .read_exact(&mut head)
+        .expect("a frame header arrives");
+    let header = fjord_wire::frame::decode_header(&head).expect("a frame header");
+    let mut payload = vec![0u8; header.length as usize];
+    stream
+        .read_exact(&mut payload)
+        .expect("its payload arrives");
+    header
+}
+
+fn send_peer_frame(
+    stream: &mut dyn Duplex,
+    kind: fjord_wire::FrameKind,
+    id: fjord_wire::StreamId,
+    payload: &[u8],
+) {
+    let mut out = vec![];
+    fjord_wire::frame::encode_frame(&mut out, kind, id, payload).expect("a frame encodes");
+    stream.write_all(&out).expect("the frame is sent");
+}
+
+/// The refusal a finished connection gives, as opposed to whatever the socket itself
+/// would say if it were asked again.
+#[track_caller]
+fn assert_refused_as_finished<T: std::fmt::Debug>(result: Result<T, ClientError>) {
+    assert!(
+        matches!(&result, Err(ClientError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotConnected
+                && error.to_string().contains("this connection is finished")),
+        "a finished connection refuses further use: {result:?}"
+    );
+}
+
+/// **An interrupt from a second thread ends a read the server never answers**, on both
+/// transports, and the connection refuses everything afterwards.
+///
+/// The peer holds the socket open and says nothing, so nothing but the interrupt can
+/// end the call — which is why the call runs on its own thread and is waited for with
+/// a bound: without the interrupt this is a hang, and a hang must fail rather than
+/// stall the suite.
+#[test]
+fn an_interrupt_ends_a_read_the_server_never_answers() {
+    use std::sync::mpsc;
+
+    for pipe in [Pipe::Unix, Pipe::Tcp] {
+        let (asked, was_asked) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+
+        let peer = fake_peer(pipe, move |mut stream| {
+            read_peer_frame(&mut stream);
+            asked.send(()).expect("the test is listening");
+            let _ = held.recv();
+        });
+
+        let mut connection = peer.open();
+        let interrupter = connection.interrupter();
+
+        let (answer, answered) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let blocked = connection.count("F where src.File F");
+            let afterwards = connection.count("F where src.File F");
+            answer
+                .send((blocked, afterwards))
+                .expect("the test is listening");
+        });
+
+        was_asked
+            .recv_timeout(PROMPTLY)
+            .expect("the request reaches the peer");
+        assert!(
+            answered
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "{pipe:?}: the call is blocked while the peer says nothing"
+        );
+
+        interrupter.interrupt();
+
+        let (blocked, afterwards) = answered
+            .recv_timeout(PROMPTLY)
+            .unwrap_or_else(|_| panic!("{pipe:?}: the interrupt ends the blocked read"));
+
+        assert!(
+            matches!(blocked, Err(ClientError::Io(_))),
+            "{pipe:?}: the blocked call fails as I/O: {blocked:?}"
+        );
+        assert_refused_as_finished(afterwards);
+
+        reader.join().expect("the reader exits cleanly");
+        drop(release);
+        peer.thread.join().expect("the fake peer exits cleanly");
+    }
+}
+
+/// **An interrupt is honoured even when the socket still has bytes to give.**
+///
+/// Shutting a socket down does not discard what the kernel has buffered, and a real
+/// server streams ahead of a paging client — so after one page, the rest of the result
+/// may already be readable. An interrupt that only shut the socket down would let the
+/// result carry on from the buffer.
+#[test]
+fn an_interrupt_between_two_pages_ends_the_result_and_the_connection() {
+    let serving = start();
+    let mut connection = serving.open(Mode::ReadWrite);
+    seed(&mut connection, 2_000);
+
+    let mut rows = connection.query("F where src.File F").expect("a query");
+    assert_eq!(connection.take(&mut rows, 5).expect("a page").len(), 5);
+
+    let interrupter = connection.interrupter();
+    interrupter.interrupt();
+    // Twice is the same as once.
+    interrupter.interrupt();
+
+    assert_refused_as_finished(connection.next_row(&mut rows));
+    assert_refused_as_finished(connection.query("F where src.File F"));
+}
+
+/// **A read that fails part-way through a frame finishes the connection.**
+///
+/// The peer sends three bytes of a nine-byte header and hangs up. What the socket
+/// would say to a second call is its own business; the claim is that the client does
+/// not ask it.
+#[test]
+fn a_connection_whose_read_failed_refuses_further_use() {
+    let peer = fake_peer(Pipe::Unix, |mut stream| {
+        read_peer_frame(&mut stream);
+        stream.write_all(&[b'n', 1, 0]).expect("half a header");
+    });
+
+    let mut connection = peer.open();
+
+    let failed = connection.count("F where src.File F");
+    assert!(
+        matches!(&failed, Err(ClientError::Io(error))
+            if error.kind() == std::io::ErrorKind::UnexpectedEof),
+        "the truncated frame is an I/O error: {failed:?}"
+    );
+
+    assert_refused_as_finished(connection.count("F where src.File F"));
+
+    peer.thread.join().expect("the fake peer exits cleanly");
+}
+
+/// **A header that does not decode finishes the connection too**, and this is the case
+/// where carrying on would *work*.
+///
+/// After the bad header the peer sends a well-formed answer to the next request, on
+/// the stream id that request will be given. A client that read on would return it as
+/// a count — a right-looking answer from a socket whose framing it had already lost.
+#[test]
+fn a_connection_that_lost_its_framing_does_not_read_on() {
+    use fjord_wire::{StreamId, protocol::kinds};
+
+    let peer = fake_peer(Pipe::Unix, |mut stream| {
+        read_peer_frame(&mut stream);
+
+        // A declared payload length beyond the frame layer's maximum.
+        stream
+            .write_all(&[0xFF; fjord_wire::frame::HEADER_LEN])
+            .expect("a bad header");
+
+        send_peer_frame(&mut stream, kinds::COUNT, StreamId(2), &7u64.to_le_bytes());
+        send_peer_frame(&mut stream, kinds::COMPLETE, StreamId(2), &[]);
+    });
+
+    let mut connection = peer.open();
+
+    let failed = connection.count("F where src.File F");
+    assert!(
+        matches!(failed, Err(ClientError::Wire(_))),
+        "the bad header is a wire error: {failed:?}"
+    );
+
+    peer.thread
+        .join()
+        .expect("the fake peer has sent everything");
+
+    assert_refused_as_finished(connection.count("F where src.File F"));
+}
+
+/// **An interrupter does not keep the connection open.**
+///
+/// A program that parks one beside a deadline and forgets it must not thereby hold a
+/// socket — and a server-side connection slot — past the connection's own drop.
+#[test]
+fn an_interrupter_outliving_its_connection_holds_nothing_open() {
+    use std::sync::mpsc;
+
+    let (closed, was_closed) = mpsc::channel();
+
+    let peer = fake_peer(Pipe::Unix, move |mut stream| {
+        let read = stream.read(&mut [0u8; 1]).expect("a read");
+        closed.send(read).expect("the test is listening");
+    });
+
+    let connection = peer.open();
+    let interrupter = connection.interrupter();
+    drop(connection);
+
+    assert_eq!(
+        was_closed.recv_timeout(PROMPTLY),
+        Ok(0),
+        "the peer sees the connection close while the interrupter is still held"
+    );
+
+    interrupter.interrupt();
+
+    peer.thread.join().expect("the fake peer exits cleanly");
+}
+
+// ---- a socket the caller made -----------------------------------------------
+
+/// A listener nobody accepts from, kept alive by what this returns: a connect to it
+/// succeeds from the backlog and nothing is ever said, which from the client's end is
+/// a peer that accepted and went quiet.
+fn unanswering(pipe: Pipe) -> (fjord_client::Endpoint, Box<dyn std::any::Any>) {
+    match pipe {
+        Pipe::Unix => {
+            let dir = tempfile::tempdir().expect("a scratch directory");
+            let socket = dir.path().join("quiet.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+            (
+                fjord_client::Endpoint::Unix(socket),
+                Box::new((listener, dir)),
+            )
+        }
+        Pipe::Tcp => {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            let authority = listener.local_addr().expect("its address").to_string();
+            (fjord_client::Endpoint::Tcp(authority), Box::new(listener))
+        }
+    }
+}
+
+/// Connect the way a program bringing its own socket would, with its own read timeout.
+fn dial(
+    endpoint: &fjord_client::Endpoint,
+    read_timeout: Option<std::time::Duration>,
+) -> fjord_client::Socket {
+    match endpoint {
+        fjord_client::Endpoint::Unix(path) => {
+            let stream = RawUnixStream::connect(path).expect("it connects");
+            stream.set_read_timeout(read_timeout).expect("a timeout");
+            stream.into()
+        }
+        fjord_client::Endpoint::Tcp(authority) => {
+            let stream = std::net::TcpStream::connect(authority).expect("it connects");
+            stream.set_read_timeout(read_timeout).expect("a timeout");
+            stream.into()
+        }
+    }
+}
+
+fn over(socket: fjord_client::Socket) -> Result<Connection, ClientError> {
+    Connection::over(socket, "code", Arc::new(schema()), Mode::ReadOnly, false)
+}
+
+/// **A peer that never answers the handshake costs what the caller's socket says**, on
+/// both transports.
+#[test]
+fn a_read_timeout_on_the_callers_socket_bounds_the_handshake() {
+    for pipe in [Pipe::Unix, Pipe::Tcp] {
+        let (endpoint, _listening) = unanswering(pipe);
+        let socket = dial(&endpoint, Some(std::time::Duration::from_millis(200)));
+
+        let started = std::time::Instant::now();
+        let refused = over(socket);
+
+        assert!(
+            matches!(refused, Err(ClientError::Io(_))),
+            "{pipe:?}: the handshake times out as I/O: {refused:?}"
+        );
+        assert!(
+            started.elapsed() < PROMPTLY,
+            "{pipe:?}: and within the caller's bound, not the test's patience"
+        );
+    }
+}
+
+/// **An interrupter taken before the handshake ends an `over` that is never answered**,
+/// on both transports — the handle for a connection that does not exist yet.
+#[test]
+fn an_interrupter_taken_from_the_socket_ends_a_handshake_that_is_never_answered() {
+    use std::sync::mpsc;
+
+    for pipe in [Pipe::Unix, Pipe::Tcp] {
+        let (endpoint, _listening) = unanswering(pipe);
+        let socket = dial(&endpoint, None);
+        let interrupter = socket.interrupter();
+
+        let (answer, answered) = mpsc::channel();
+        let opener = thread::spawn(move || {
+            answer.send(over(socket)).expect("the test is listening");
+        });
+
+        assert!(
+            answered
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "{pipe:?}: the handshake is blocked while the peer says nothing"
+        );
+
+        interrupter.interrupt();
+
+        let refused = answered
+            .recv_timeout(PROMPTLY)
+            .unwrap_or_else(|_| panic!("{pipe:?}: the interrupt ends the handshake"));
+        assert!(
+            matches!(refused, Err(ClientError::Io(_))),
+            "{pipe:?}: the interrupted handshake fails as I/O: {refused:?}"
+        );
+
+        opener.join().expect("the opener exits cleanly");
+    }
+}
+
+/// **A timeout that expires mid-conversation finishes the connection**, as an interrupt
+/// does: the read it cut short may have been part-way through a frame.
+#[test]
+fn a_read_that_timed_out_finishes_the_connection() {
+    use std::sync::mpsc;
+
+    let (release, held) = mpsc::channel::<()>();
+    let peer = fake_peer(Pipe::Unix, move |mut stream| {
+        read_peer_frame(&mut stream);
+        let _ = held.recv();
+    });
+
+    let mut connection = over(dial(
+        &peer.endpoint,
+        Some(std::time::Duration::from_millis(200)),
+    ))
+    .expect("the handshake completes");
+
+    let timed_out = connection.count("F where src.File F");
+    assert!(
+        matches!(timed_out, Err(ClientError::Io(_))),
+        "the unanswered count times out as I/O: {timed_out:?}"
+    );
+
+    assert_refused_as_finished(connection.count("F where src.File F"));
+
+    drop(release);
+    peer.thread.join().expect("the fake peer exits cleanly");
+}
+
+/// **A connection made over a caller's socket is an ordinary connection** — against a
+/// real server, so the handshake `over` performs is the one the server expects.
+#[test]
+fn a_connection_over_a_callers_socket_queries_a_real_server() {
+    let serving = start();
+    seed(&mut serving.open(Mode::ReadWrite), 3);
+
+    let stream = RawUnixStream::connect(&serving.socket).expect("it connects");
+    let mut connection = over(stream.into()).expect("the handshake completes");
+
+    assert_eq!(connection.count("F where src.File F").expect("a count"), 3);
+}
