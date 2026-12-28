@@ -5,6 +5,37 @@ not promised to be stable across its minor versions — a database written by on
 version that wrote it. What *is* promised inside a series is the append-only discipline the
 format stamp and the marker table enforce: nothing already written is renumbered.
 
+## Unreleased
+
+### A program can apply its I/O policy to a client connection · `Connection::over`, `Interrupter`
+
+`fjord-client` has always said that timeouts belong to the program, and the program could
+not apply one: the socket was made inside `connect`, `connect_tcp` and `open` and held
+privately, so a peer that accepted and said nothing blocked the handshake for ever, a
+server that stopped mid-result blocked the read for ever, and nothing a caller held could
+end either (#97).
+
+- **`Connection::over`** completes the handshake over a socket the caller already
+  connected and configured — a `UnixStream`, a `TcpStream`, or a `Socket` made from either.
+  A read timeout set on it bounds every read, the handshake's included. `connect` and
+  `connect_tcp` are now written in terms of it and behave as they did. `over` uses the
+  socket as given, so a caller bringing a TCP stream sets `set_nodelay(true)` itself.
+- **`Interrupter`** ends a connection from another thread: `interrupt()` shuts the socket
+  down and the blocked call returns `ClientError::Io`. `Socket::interrupter` gives one
+  before the handshake and `Connection::interrupter` the same handle after it. It holds the
+  socket weakly, so one that outlives its connection keeps nothing open.
+- **A failed connection refuses further use.** After an interrupt, a read or write that
+  failed or timed out, or a frame header that does not decode, every later call on that
+  connection is `ClientError::Io` with kind `NotConnected`. A frame may have been half
+  read, and the alternative is decoding the middle of a payload as a header. Drop the
+  connection and open another; a resume token taken earlier is still good on the new one.
+
+`fjord-db` re-exports `Interrupter` and `Socket`. Additions only: nothing on the wire
+moved, `ClientError` has no new variant, and no existing signature changed. The one
+difference a caller could observe is the third point — a second call on a connection whose
+first call failed in I/O now gets the refusal above instead of whatever the socket would
+have said.
+
 ## 0.6.3 — 2026-10-10
 
 **The query language learned two things, the .NET indexer learned four, one schema moved,
