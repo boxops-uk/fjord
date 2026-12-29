@@ -5,7 +5,7 @@ not promised to be stable across its minor versions — a database written by on
 version that wrote it. What *is* promised inside a series is the append-only discipline the
 format stamp and the marker table enforce: nothing already written is renumbered.
 
-## 0.7.0 — 2026-12-28
+## 0.7.0 — 2026-12-29
 
 **The client has a seam for the program's I/O policy.** A caller can hand `fjord-client` a
 socket it made and configured, end a blocked call from another thread, and rely on a
