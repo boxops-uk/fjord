@@ -5,7 +5,19 @@ not promised to be stable across its minor versions — a database written by on
 version that wrote it. What *is* promised inside a series is the append-only discipline the
 format stamp and the marker table enforce: nothing already written is renumbered.
 
-## Unreleased
+## 0.7.0 — 2026-12-29
+
+**The client has a seam for the program's I/O policy.** A caller can hand `fjord-client` a
+socket it made and configured, end a blocked call from another thread, and rely on a
+connection that failed mid-frame refusing to be used again.
+
+**A minor because two published crates gained API**, `fjord-client` and `fjord-db`.
+Nothing on disk or on the wire moved: the storage codec, the format stamp and the protocol
+are `0.6.3`'s, a database written by that version reads here, and a `0.6.3` client and a
+`0.7.0` server talk to each other as before. `fjord-schema` and `fjord-wire` are
+republished at this number with exactly the code they had, and `Boxops.Fjord.Client` is
+`0.7.0` with no source change. `Boxops.Fjord.Indexer` took `0.7.0` at the last release and
+is not republished.
 
 ### A program can apply its I/O policy to a client connection · `Connection::over`, `Interrupter`
 
@@ -35,6 +47,15 @@ moved, `ClientError` has no new variant, and no existing signature changed. The 
 difference a caller could observe is the third point — a second call on a connection whose
 first call failed in I/O now gets the refusal above instead of whatever the socket would
 have said.
+
+### The .NET build no longer fails on an advisory against a package it never chose
+
+GHSA-2fmv-rv2c-59x7 was published against `System.Security.Cryptography.Pkcs` 9.0.0, which
+the indexer resolves through the MSBuild packages Buildalyzer depends on. The solution
+builds with `-warnaserror`, so every branch went red without anything in the tree changing.
+`Boxops.Fjord.Indexer` now names 9.0.23 directly, which lifts the version for it and for
+the test project (#99). The indexer's version did not move, so the `0.7.0` on nuget.org is
+the build that still resolves 9.0.0.
 
 ## 0.6.3 — 2026-10-10
 
